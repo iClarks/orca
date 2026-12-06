@@ -1,0 +1,342 @@
+name: Sync upstream
+
+# Merge https://github.com/stablyai/orca main into this fork's main.
+# A merge keeps local commits, including this workflow. This job never resets
+# to upstream, never runs `gh repo sync`, and never force-pushes.
+#
+# The schedule does not run until GitHub Actions is enabled on the fork
+# (Actions tab → enable workflows). GitHub disables schedules on new forks.
+on:
+  schedule:
+    # 16:00 UTC daily, which is midnight in Beijing (CST, UTC+8, no daylight saving).
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+
+# contents: write pushes the merge. pull-requests: write opens a PR when main
+# rejects that push or the merge conflicts.
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream main
+    if: github.repository == 'iClarks/orca'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          # Full history is fetched in the next step, and only for main.
+          # fetch-depth 0 would also download every branch and tag.
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: true
+          token: ${{ github.token }}
+
+      - name: Merge upstream into main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_URL: https://github.com/stablyai/orca.git
+          UPSTREAM_REPO: stablyai/orca
+          SYNC_BRANCH: sync/upstream
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_MERGE_AUTOEDIT=no
+          export GIT_EDITOR=true
+
+          # Merge upstream into this fork. Never reset to upstream, never
+          # `gh repo sync`, and never force-push.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Complete main only. A fetch-depth of 0 would download every branch and tag.
+          origin_main_ref="+refs/heads/main:refs/remotes/origin/main"
+          git config remote.origin.fetch "${origin_main_ref}"
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            echo "Fetching the full history of origin/main."
+            git fetch --no-tags --unshallow origin "${origin_main_ref}"
+          else
+            git fetch --no-tags origin "${origin_main_ref}"
+          fi
+
+          if ! git remote get-url upstream >/dev/null 2>&1; then
+            git remote add upstream "${UPSTREAM_URL}"
+          fi
+          git config remote.upstream.url "${UPSTREAM_URL}"
+          upstream_main_ref="+refs/heads/main:refs/remotes/upstream/main"
+          git config remote.upstream.fetch "${upstream_main_ref}"
+          echo "Fetching ${UPSTREAM_REPO} main."
+          git fetch --no-tags upstream "${upstream_main_ref}"
+          upstream_sha="$(git rev-parse upstream/main)"
+          echo "Upstream ${UPSTREAM_REPO} main is ${upstream_sha}."
+
+          : "${GITHUB_RUN_ID:=manual}"
+          : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+          : "${GITHUB_REPOSITORY_OWNER:?GITHUB_REPOSITORY_OWNER is required}"
+
+          write_summary() {
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$@" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          }
+
+          merge_upstream() {
+            local merge_log merge_message merge_status
+            # Always return 0. A non-zero return with set -e would abort the
+            # step before the caller can record the status.
+            ALREADY_UP_TO_DATE=0
+            CONFLICTED=""
+            MERGE_RC=0
+            if git merge-base --is-ancestor "${upstream_sha}" HEAD; then
+              ALREADY_UP_TO_DATE=1
+              return 0
+            fi
+            merge_log="$(mktemp)"
+            merge_message="$(printf 'Merge upstream %s main\n\nUpstream: https://github.com/%s/commit/%s\n' "${UPSTREAM_REPO}" "${UPSTREAM_REPO}" "${upstream_sha}")"
+            set +e
+            git merge --no-edit -m "${merge_message}" upstream/main >"${merge_log}" 2>&1
+            merge_status=$?
+            set -e
+            cat "${merge_log}"
+            if [ "${merge_status}" -eq 0 ]; then
+              return 0
+            fi
+            CONFLICTED="$(git diff --name-only --diff-filter=U || true)"
+            if [ -n "${CONFLICTED}" ]; then
+              git merge --abort
+              MERGE_RC=2
+              return 0
+            fi
+            echo "::error::Merging upstream ${upstream_sha} failed without a file conflict. main was not pushed."
+            git merge --abort || true
+            exit 1
+          }
+
+          require_workflow_file() {
+            local sha="$1"
+            if ! git cat-file -e "${sha}:.github/workflows/sync-upstream.yml" 2>/dev/null; then
+              echo "::error::Refusing to publish ${sha} because it does not contain .github/workflows/sync-upstream.yml. main was not reset to upstream."
+              exit 1
+            fi
+          }
+
+          push_main() {
+            PUSH_LOG="$(mktemp)"
+            set +e
+            git push origin "HEAD:main" >"${PUSH_LOG}" 2>&1
+            PUSH_STATUS=$?
+            set -e
+            cat "${PUSH_LOG}"
+          }
+
+          push_rejected_as_non_fast_forward() {
+            grep -q 'non-fast-forward' "${PUSH_LOG}" \
+              && ! grep -Eqi 'protected branch|GH006|GH013|rule violation|ruleset' "${PUSH_LOG}"
+          }
+
+          open_pr() {
+            local branch="$1" title="$2" body_file="$3" existing
+            if ! command -v gh >/dev/null 2>&1; then
+              echo "::error::gh is required to open a pull request for ${branch}."
+              exit 1
+            fi
+            existing="$(gh pr list --repo "${GITHUB_REPOSITORY}" --base main --head "${GITHUB_REPOSITORY_OWNER}:${branch}" --state open --json url --jq '.[0].url // empty')"
+            existing="$(printf '%s' "${existing}" | tr -d '\r')"
+            if [ -n "${existing}" ]; then
+              PR_URL="${existing}"
+              PR_EXISTED=1
+              echo "Pull request already open: ${PR_URL}"
+              return 0
+            fi
+            PR_URL="$(gh pr create --repo "${GITHUB_REPOSITORY}" --base main --head "${branch}" --title "${title}" --body-file "${body_file}")"
+            PR_URL="$(printf '%s' "${PR_URL}" | tr -d '\r')"
+            PR_EXISTED=0
+            echo "Opened ${PR_URL}"
+          }
+
+          update_branch_with_merge() {
+            local target="$1" merged_sha="$2" wt status
+            wt="$(mktemp -d)"
+            git worktree add --detach "${wt}" "origin/${target}"
+            set +e
+            git -C "${wt}" merge --no-edit -m "Merge latest upstream sync into ${target}" "${merged_sha}"
+            status=$?
+            set -e
+            if [ "${status}" -ne 0 ]; then
+              git -C "${wt}" merge --abort || true
+              git worktree remove "${wt}" || true
+              rm -rf "${wt}"
+              return 1
+            fi
+            set +e
+            git -C "${wt}" push origin "HEAD:refs/heads/${target}"
+            status=$?
+            set -e
+            git worktree remove "${wt}" || true
+            rm -rf "${wt}"
+            [ "${status}" -eq 0 ]
+          }
+
+          publish_sync_branch() {
+            local target="${SYNC_BRANCH}" merged_sha existing_pr
+            merged_sha="$(git rev-parse HEAD)"
+            MERGED_SHA="${merged_sha}"
+            require_workflow_file "${merged_sha}"
+
+            if ! git ls-remote --exit-code --heads origin "${target}" >/dev/null 2>&1; then
+              git push origin "${merged_sha}:refs/heads/${target}"
+              PUBLISHED_BRANCH="${target}"
+              return 0
+            fi
+
+            existing_pr="$(gh pr list --repo "${GITHUB_REPOSITORY}" --base main --head "${GITHUB_REPOSITORY_OWNER}:${target}" --state open --json url --jq '.[0].url // empty')"
+            existing_pr="$(printf '%s' "${existing_pr}" | tr -d '\r')"
+            git fetch --no-tags origin "+refs/heads/${target}:refs/remotes/origin/${target}"
+
+            if git merge-base --is-ancestor "origin/${target}" "${merged_sha}"; then
+              git push origin "${merged_sha}:refs/heads/${target}"
+              PUBLISHED_BRANCH="${target}"
+              return 0
+            fi
+
+            if [ -n "${existing_pr}" ] && update_branch_with_merge "${target}" "${merged_sha}"; then
+              PUBLISHED_BRANCH="${target}"
+              return 0
+            fi
+
+            if [ -z "${existing_pr}" ]; then
+              echo "Deleting ${target} because it has no open pull request and is not a fast-forward of this merge."
+              if git push origin --delete "${target}"; then
+                git push origin "${merged_sha}:refs/heads/${target}"
+                PUBLISHED_BRANCH="${target}"
+                return 0
+              fi
+              echo "Could not delete ${target}."
+            else
+              echo "Leaving the open ${target} branch unchanged because updating it would require a force-push."
+            fi
+
+            target="sync/upstream-${GITHUB_RUN_ID}"
+            echo "Publishing ${target} without rewriting ${SYNC_BRANCH}."
+            git push origin "${merged_sha}:refs/heads/${target}"
+            PUBLISHED_BRANCH="${target}"
+          }
+
+          handle_conflicts() {
+            local branch body shown count remote_sha
+            branch="sync/upstream-conflicts-${upstream_sha:0:12}"
+            remote_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
+            if [ -z "${remote_sha}" ]; then
+              git push origin "${upstream_sha}:refs/heads/${branch}"
+            elif [ "${remote_sha}" != "${upstream_sha}" ]; then
+              echo "::error::${branch} points at ${remote_sha}, not upstream ${upstream_sha}. Refusing to force-push."
+              exit 1
+            else
+              echo "Branch ${branch} already points at upstream."
+            fi
+
+            count="$(printf '%s\n' "${CONFLICTED}" | sed '/^$/d' | wc -l | tr -d ' ')"
+            shown="$(printf '%s\n' "${CONFLICTED}" | sed '/^$/d' | head -n 200 || true)"
+            echo "Merge conflicts (${count}):"
+            printf '%s\n' "${shown}"
+            body="$(mktemp)"
+            {
+              printf '%s\n' "Automatic merge of upstream \`${UPSTREAM_REPO}\` (\`${upstream_sha}\`) into \`main\` hit conflicts. This pull request was opened so they can be resolved by hand."
+              printf '\n'
+              printf '%s\n' "Upstream: https://github.com/${UPSTREAM_REPO}/commit/${upstream_sha}"
+              printf '%s\n' "Fork \`main\` at this run: https://github.com/${GITHUB_REPOSITORY}/commit/${FORK_SHA}"
+              printf '\n'
+              printf '%s\n' "Conflicted paths (${count}):"
+              printf '\n'
+              printf '%s\n' '```'
+              printf '%s\n' "${shown}"
+              if [ "${count}" -gt 200 ]; then
+                printf '%s\n' "... and $((count - 200)) more"
+              fi
+              printf '%s\n' '```'
+              printf '\n'
+              printf '%s\n' "Nothing was force-pushed, and \`main\` was not reset to upstream. Local commits on \`main\`, including \`.github/workflows/sync-upstream.yml\`, are unchanged."
+              printf '\n'
+              printf '%s\n' "Resolve the conflicts and merge them into \`main\` with a merge commit so this fork's commits stay. Do not reset \`main\` to upstream and do not force-push \`main\`. Closing this pull request without a resolution leaves the fork behind upstream."
+            } > "${body}"
+
+            open_pr "${branch}" "Sync upstream: resolve merge conflicts with ${UPSTREAM_REPO}" "${body}"
+            write_summary "## Sync upstream" "" "Merge conflicts with upstream \`${upstream_sha}\`. Resolve them in ${PR_URL}." "" '```' "${shown}" '```'
+            echo "::error::Merge conflicts with upstream ${upstream_sha}. Resolve them in ${PR_URL}. main was not updated and nothing was force-pushed."
+          }
+
+          ALREADY_UP_TO_DATE=0
+          CONFLICTED=""
+          for attempt in 1 2; do
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+            git checkout -B main origin/main
+            FORK_SHA="$(git rev-parse HEAD)"
+            echo "Fork main is ${FORK_SHA} (attempt ${attempt})."
+
+            merge_upstream
+
+            if [ "${ALREADY_UP_TO_DATE}" -eq 1 ]; then
+              echo "Fork main already contains upstream ${upstream_sha}."
+              write_summary "## Sync upstream" "" "Already up to date with [\`${UPSTREAM_REPO}@${upstream_sha}\`](https://github.com/${UPSTREAM_REPO}/commit/${upstream_sha})."
+              exit 0
+            fi
+            if [ "${MERGE_RC}" -eq 2 ]; then
+              handle_conflicts
+              exit 1
+            fi
+            if [ "${MERGE_RC}" -ne 0 ]; then
+              echo "::error::Unexpected merge status ${MERGE_RC}."
+              exit 1
+            fi
+
+            MERGED_SHA="$(git rev-parse HEAD)"
+            require_workflow_file "${MERGED_SHA}"
+            push_main
+            if [ "${PUSH_STATUS}" -eq 0 ]; then
+              echo "Pushed merge ${MERGED_SHA} to main."
+              write_summary "## Sync upstream" "" "Merged [\`${UPSTREAM_REPO}@${upstream_sha}\`](https://github.com/${UPSTREAM_REPO}/commit/${upstream_sha}) into \`main\` as \`${MERGED_SHA}\` and pushed it. Local commits, including this workflow, stayed in the merge."
+              exit 0
+            fi
+
+            if [ "${attempt}" -eq 1 ] && push_rejected_as_non_fast_forward; then
+              echo "Push was not a fast-forward. Fetching main and merging once more."
+              continue
+            fi
+
+            echo "Direct push to main was blocked."
+            publish_sync_branch
+            body="$(mktemp)"
+            {
+              printf '%s\n' "Direct push to \`main\` was blocked, so this pull request carries the merge instead."
+              printf '\n'
+              printf '%s\n' "The merge itself succeeded. It brings [${UPSTREAM_REPO}@${upstream_sha}](https://github.com/${UPSTREAM_REPO}/commit/${upstream_sha}) into \`main\` and keeps this fork's local commits, including \`.github/workflows/sync-upstream.yml\`."
+              printf '\n'
+              printf '%s\n' "Merged commit: \`${MERGED_SHA}\`"
+              printf '%s\n' "Fork \`main\` at this run: https://github.com/${GITHUB_REPOSITORY}/commit/${FORK_SHA}"
+              printf '\n'
+              printf '%s\n' "Push rejection:"
+              printf '\n'
+              printf '%s\n' '```'
+              cat "${PUSH_LOG}"
+              printf '%s\n' '```'
+              printf '\n'
+              printf '%s\n' "Merging this pull request updates \`main\`. Nothing was force-pushed."
+            } > "${body}"
+            open_pr "${PUBLISHED_BRANCH}" "Sync upstream ${UPSTREAM_REPO}" "${body}"
+            if [ "${PR_EXISTED}" -eq 1 ]; then
+              gh pr comment "${PR_URL}" --repo "${GITHUB_REPOSITORY}" --body "Updated this pull request with upstream \`${upstream_sha}\`. Direct push to \`main\` is still blocked. Nothing was force-pushed." \
+                || echo "Could not comment on ${PR_URL}."
+            fi
+            write_summary "## Sync upstream" "" "Direct push to \`main\` was blocked. The merge is in ${PR_URL}."
+            exit 0
+          done
